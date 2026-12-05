@@ -78,6 +78,7 @@ Exit status:
 
 	var kubeconfig, contextName, namespace, output, failOn string
 	var skipTools bool
+	var trivyConfigTimeout, trivyImageTimeout time.Duration
 
 	scan := &cobra.Command{
 		Use:   "scan",
@@ -86,12 +87,21 @@ Exit status:
 
 Native checks cover RBAC, service accounts, Secrets, Pod Security, network
 policy, admission, images, quotas, and control-plane arguments when the
-kube-apiserver Pod spec is visible. Trivy vulnerability, misconfiguration,
-secret, and RBAC scans run when trivy is installed. The node-collector
-Job is disabled, so a kind cluster does not fail the scan when that Job
-hits its deadline. Kubescape runs the NSA, MITRE, CIS Kubernetes v1.12,
-and SOC 2 frameworks when kubescape is installed. Image CVEs are
-TRIVY-VULN findings in the same report.
+kube-apiserver Pod spec is visible. Trivy runs two commands when it is
+installed. The config command scans misconfigurations, Secrets, and RBAC
+without downloading images. The image command scans image vulnerabilities
+and image secrets and is allowed longer to finish. Config findings are kept
+when the image command is killed. The node-collector Job is disabled, so a
+kind cluster does not fail the scan when that Job hits its deadline.
+Kubescape runs the NSA, MITRE, CIS Kubernetes v1.12, and SOC 2 frameworks
+when kubescape is installed. Image CVEs are TRIVY-VULN findings in the same
+report. The log prints every kubectl, trivy, and kubescape command.
+
+--trivy-config-timeout limits the misconfig, secret, and RBAC command. The
+default is 15m. --trivy-image-timeout limits the image vulnerability and
+secret command. The default is 35m. Both accept a Go duration such as 30m,
+90m, or 2h. The trivy --timeout printed in the log uses that value. The scan
+waits for both commands, so a longer flag is not cut short by the scanner.
 
 The default output directory is reports/posture-report-<context>-<UTC timestamp>/.
 Progress is written to stderr while the scan runs. Platform namespaces are tagged
@@ -102,23 +112,34 @@ Listing Secrets returns their data. The scanner keeps only name, namespace, and 
 		Example: `  posture scan
   posture scan --kubeconfig ~/.kube/config --context dev
   posture scan --namespace shop --output ./out --skip-tools
-  posture scan --fail-on critical`,
+  posture scan --fail-on critical
+  posture scan --trivy-config-timeout 30m --trivy-image-timeout 90m`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			threshold, err := parseFailOn(failOn)
 			if err != nil {
 				return &ExitError{Code: 2, Err: err}
 			}
-			ctx, cancel := context.WithTimeout(cmd.Context(), 20*time.Minute)
+			configTimeout, err := parsePositiveDuration("--trivy-config-timeout", trivyConfigTimeout)
+			if err != nil {
+				return &ExitError{Code: 2, Err: err}
+			}
+			imageTimeout, err := parsePositiveDuration("--trivy-image-timeout", trivyImageTimeout)
+			if err != nil {
+				return &ExitError{Code: 2, Err: err}
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), scanDeadline(configTimeout, imageTimeout))
 			defer cancel()
 			return runScan(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), scanConfig{
-				Kubeconfig: kubeconfig,
-				Context:    contextName,
-				Namespace:  namespace,
-				Output:     output,
-				SkipTools:  skipTools,
-				FailOn:     threshold,
-				Now:        time.Now(),
+				Kubeconfig:         kubeconfig,
+				Context:            contextName,
+				Namespace:          namespace,
+				Output:             output,
+				SkipTools:          skipTools,
+				FailOn:             threshold,
+				TrivyConfigTimeout: configTimeout,
+				TrivyImageTimeout:  imageTimeout,
+				Now:                time.Now(),
 			})
 		},
 	}
@@ -128,6 +149,8 @@ Listing Secrets returns their data. The scanner keeps only name, namespace, and 
 	scan.Flags().StringVar(&output, "output", "", "directory for report.json and report.md (default: reports/posture-report-<context>-<timestamp>)")
 	scan.Flags().BoolVar(&skipTools, "skip-tools", false, "do not run trivy or kubescape")
 	scan.Flags().StringVar(&failOn, "fail-on", "", "exit 1 when a failing finding is at this severity or above: high or critical")
+	scan.Flags().DurationVar(&trivyConfigTimeout, "trivy-config-timeout", 15*time.Minute, "limit for the trivy misconfig, secret, and RBAC command (30m, 90m, 2h)")
+	scan.Flags().DurationVar(&trivyImageTimeout, "trivy-image-timeout", 35*time.Minute, "limit for the trivy image vulnerability and secret command (30m, 90m, 2h)")
 
 	controls := &cobra.Command{
 		Use:   "controls",
@@ -148,13 +171,26 @@ Trivy and Kubescape add extra findings at scan time. Those ids are not part of t
 }
 
 type scanConfig struct {
-	Kubeconfig string
-	Context    string
-	Namespace  string
-	Output     string
-	SkipTools  bool
-	FailOn     model.Severity
-	Now        time.Time
+	Kubeconfig         string
+	Context            string
+	Namespace          string
+	Output             string
+	SkipTools          bool
+	FailOn             model.Severity
+	TrivyConfigTimeout time.Duration
+	TrivyImageTimeout  time.Duration
+	Now                time.Time
+}
+
+// scanDeadline is long enough for the API lists and both trivy commands.
+// The commands run one after the other, and each gets one extra minute so
+// trivy can exit on its own --timeout. Kubescape runs alongside them.
+func scanDeadline(configTimeout, imageTimeout time.Duration) time.Duration {
+	budget := configTimeout + imageTimeout + 7*time.Minute
+	if budget < 20*time.Minute {
+		return 20 * time.Minute
+	}
+	return budget
 }
 
 func parseFailOn(raw string) (model.Severity, error) {
@@ -168,6 +204,13 @@ func parseFailOn(raw string) (model.Severity, error) {
 	default:
 		return "", fmt.Errorf("--fail-on must be high or critical")
 	}
+}
+
+func parsePositiveDuration(name string, d time.Duration) (time.Duration, error) {
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be greater than 0", name)
+	}
+	return d, nil
 }
 
 func runScan(ctx context.Context, stdout, stderr io.Writer, cfg scanConfig) error {
@@ -199,6 +242,7 @@ func runScan(ctx context.Context, stdout, stderr io.Writer, cfg scanConfig) erro
 	var (
 		nativeFindings []model.Finding
 		trivyFindings  []model.Finding
+		trivyVulns     []model.Vulnerability
 		ksFindings     []model.Finding
 		trivyStatus    model.Collector
 		ksStatus       model.Collector
@@ -221,21 +265,42 @@ func runScan(ctx context.Context, stdout, stderr io.Writer, cfg scanConfig) erro
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			tctx, cancel := context.WithTimeout(ctx, 12*time.Minute)
-			defer cancel()
-			log.printf("trivy started (vulnerability, misconfig, secret, and rbac checks)")
-			log.printf("trivy command: %s", trivy.Command(trivy.Options{
+			base := trivy.Options{
 				Kubeconfig: cfg.Kubeconfig,
 				Namespace:  cfg.Namespace,
-			}))
-			tctx = runexec.WithStderr(tctx, &prefixWriter{dst: log, prefix: "trivy"})
-			stop := heartbeat(tctx, log, "trivy")
-			defer stop()
-			trivyFindings, trivyStatus = trivy.Collect(tctx, trivy.Options{
-				Kubeconfig: cfg.Kubeconfig,
-				Namespace:  cfg.Namespace,
-			})
-			log.printf("trivy %s, %d findings", collectorDetail(trivyStatus), len(trivyFindings))
+			}
+			invocations := trivy.Invocations(cfg.TrivyConfigTimeout, cfg.TrivyImageTimeout)
+			opts := make([]trivy.Options, len(invocations))
+			for i, inv := range invocations {
+				opts[i] = inv.Options(base)
+				log.printf("trivy %s command: %s", inv.Name, trivy.Command(opts[i]))
+			}
+			var parts []trivy.Part
+			for i, inv := range invocations {
+				if err := ctx.Err(); err != nil {
+					parts = append(parts, trivy.Part{
+						Name:   inv.Name,
+						Status: model.Collector{Name: "trivy", Status: "error", Detail: err.Error()},
+					})
+					log.printf("trivy %s skipped, scan deadline reached", inv.Name)
+					continue
+				}
+				// One extra minute lets trivy exit on its own --timeout and
+				// print that error before the process is killed.
+				tctx, cancel := context.WithTimeout(ctx, inv.Timeout+time.Minute)
+				log.printf("trivy %s started", inv.Name)
+				tctx = runexec.WithStderr(tctx, &prefixWriter{dst: log, prefix: "trivy " + inv.Name})
+				stop := heartbeat(tctx, log, "trivy "+inv.Name)
+				findings, vulns, status := trivy.Collect(tctx, opts[i])
+				stop()
+				cancel()
+				log.printf("trivy %s %s, %d findings, %d vulnerabilities", inv.Name, collectorDetail(status), len(findings), len(vulns))
+				parts = append(parts, trivy.Part{Name: inv.Name, Findings: findings, Vulns: vulns, Status: status})
+				if status.Status == "skipped" {
+					break
+				}
+			}
+			trivyFindings, trivyVulns, trivyStatus = trivy.Combine(parts)
 		}()
 		go func() {
 			defer wg.Done()
@@ -278,7 +343,8 @@ func runScan(ctx context.Context, stdout, stderr io.Writer, cfg scanConfig) erro
 			trivyStatus,
 			ksStatus,
 		},
-		Findings: findings,
+		Vulnerabilities: trivyVulns,
+		Findings:        findings,
 	}
 	rep.Summary = catalog.Summarize(findings)
 

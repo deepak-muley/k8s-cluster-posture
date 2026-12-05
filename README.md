@@ -22,6 +22,8 @@ go run ./cmd/posture scan \
 ```
 
 - `--skip-tools` skips Trivy and Kubescape.
+- `--trivy-config-timeout 30m` raises the misconfig, secret, and RBAC limit. The default is `15m`.
+- `--trivy-image-timeout 90m` raises the image vulnerability and secret limit. The default is `35m`.
 - `--fail-on high` or `--fail-on critical` exits 1 when a failing finding is at this severity or above.
 - Exit 2 means the API could not be reached, the arguments were invalid, or the report could not be written.
 - Exit 0 means the scan finished. Findings alone do not change the exit code unless `--fail-on` is set.
@@ -81,23 +83,27 @@ kubectl get runtimeclasses
 
 `--namespace shop` changes the namespaced gets from `-A` to `-n shop`. `kubectl get secrets` prints Secret data; the scanner keeps only the name, namespace, and type.
 
-Trivy and Kubescape:
+Trivy and Kubescape. The scan log prints each of these before it runs:
 
 ```bash
-trivy k8s --quiet --timeout 12m --disable-node-collector \
-  --format json --report all --scanners vuln,misconfig,secret,rbac
+trivy k8s --timeout 15m --disable-node-collector --no-progress --list-all-pkgs=false \
+  --format json --report all --scanners misconfig,secret,rbac --skip-images
+trivy k8s --timeout 35m --disable-node-collector --no-progress --list-all-pkgs=false \
+  --format json --report all --scanners vuln,secret --parallel 1
 kubescape scan framework nsa,mitre,cis-v1.12.0,soc2 --format json --format-version v2
 ```
 
-`--scanners vuln,misconfig,secret,rbac` is every scanner `trivy k8s` accepts, in one run. Image CVEs are `TRIVY-VULN`. RBAC checks are misconfigurations on Role, RoleBinding, ClusterRole, and ClusterRoleBinding. A title that matches a native control, such as cluster-admin or a wildcard rule, is recorded on that control. `--kubeconfig` and `--include-namespaces` are added only when those flags are set. Image scanning needs registry access and is the slow part of the run. It does not scan the node OS image.
+Trivy is two commands so a slow image scan cannot throw away the other results. The config command scans misconfigurations, manifest secrets, and RBAC, and `--skip-images` stops it from downloading container images. The image command downloads images and scans them for vulnerabilities and secrets. Image CVEs are `TRIVY-VULN`. RBAC checks are misconfigurations on Role, RoleBinding, ClusterRole, and ClusterRoleBinding. A title that matches a native control, such as cluster-admin or a wildcard rule, is recorded on that control. `--kubeconfig` and `--include-namespaces` are added only when those flags are set. Image scanning needs registry access and is the slow part of the run. It does not scan the node OS image. On a cluster with hundreds of pods the image command can run well past 12 minutes. The default limits are 15 minutes for the config command and 35 minutes for the image command. `--trivy-config-timeout` and `--trivy-image-timeout` change them, and the printed `trivy --timeout` matches the flag. If the image command is killed, findings from the config command are still written. `--list-all-pkgs=false` keeps package inventories out of the JSON. `--no-progress` leaves Trivy's log lines in the scan log without the progress bar. `--parallel 1` on the image command scans one image at a time. Trivy's default of five workers locks the same cache directory, and on macOS the extra workers exit with `cache may be in use by another process`. A second `trivy` process on the machine uses that same cache and causes the same error.
 
 Kubescape runs NSA, MITRE, the vanilla CIS Kubernetes benchmark `cis-v1.12.0`, and SOC 2. That CIS benchmark is the one for kind, kubeadm, and NKP. The EKS, AKS, and GKE benchmarks are separate catalogs and are not scanned. SOC 2 adds ingress TLS and PersistentVolume encryption. A Kubescape control that fails is a finding. A control Kubescape skips, because the node-agent is not installed or the control is manual review, is `not_assessable`.
 
-Drop `--quiet` and `--format json` to read the same scan in a terminal. Kubescape then prints the compliance score and the control table. Trivy prints a table instead of the JSON report:
+Drop `--format json` to read the same scan in a terminal. Kubescape then prints the compliance score and the control table. Trivy prints a table instead of the JSON report:
 
 ```bash
-trivy k8s --timeout 12m --disable-node-collector \
-  --report summary --scanners vuln,misconfig,secret,rbac
+trivy k8s --timeout 15m --disable-node-collector --skip-images \
+  --report summary --scanners misconfig,secret,rbac
+trivy k8s --timeout 35m --disable-node-collector --parallel 1 \
+  --report summary --scanners vuln,secret
 kubescape scan framework nsa,mitre,cis-v1.12.0,soc2
 ```
 

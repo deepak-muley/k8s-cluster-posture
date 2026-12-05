@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestControlsPrintsCatalog(t *testing.T) {
@@ -30,10 +31,29 @@ func TestHelpDescribesScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := stdout.String()
-	for _, want := range []string{"--kubeconfig", "--fail-on", "--skip-tools", "report.json", "not assessable", "Examples:"} {
+	for _, want := range []string{"--kubeconfig", "--fail-on", "--skip-tools", "--trivy-config-timeout", "--trivy-image-timeout", "default is 15m", "default is 35m", "90m, or 2h", "report.json", "not assessable", "Examples:"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("scan help missing %q\n%s", want, text)
 		}
+	}
+}
+
+func TestScanDeadlineFollowsTrivyTimeouts(t *testing.T) {
+	if got := scanDeadline(30*time.Minute, 90*time.Minute); got != 127*time.Minute {
+		t.Fatalf("deadline = %s", got)
+	}
+	if got := scanDeadline(time.Minute, time.Minute); got != 20*time.Minute {
+		t.Fatalf("short deadline = %s", got)
+	}
+}
+
+func TestTrivyTimeoutRejectsZero(t *testing.T) {
+	cmd := NewRoot(&bytes.Buffer{}, &bytes.Buffer{})
+	cmd.SetArgs([]string{"scan", "--trivy-config-timeout", "0s"})
+	err := cmd.Execute()
+	var exit *ExitError
+	if !errors.As(err, &exit) || exit.Code != 2 {
+		t.Fatalf("err = %v", err)
 	}
 }
 

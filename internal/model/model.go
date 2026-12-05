@@ -88,13 +88,28 @@ type DomainCount struct {
 	Error         int    `json:"error"`
 }
 
+// Vulnerability is one image CVE occurrence. The markdown report groups these
+// by CVSS score ahead of the control sections.
+type Vulnerability struct {
+	ID               string   `json:"id"`
+	Title            string   `json:"title,omitempty"`
+	Severity         Severity `json:"severity,omitempty"`
+	Score            float64  `json:"score,omitempty"`
+	Package          string   `json:"package,omitempty"`
+	InstalledVersion string   `json:"installedVersion,omitempty"`
+	FixedVersion     string   `json:"fixedVersion,omitempty"`
+	Resource         string   `json:"resource,omitempty"`
+	URL              string   `json:"url,omitempty"`
+}
+
 // Report is the full scan result written to JSON and Markdown.
 type Report struct {
-	GeneratedAt time.Time     `json:"generatedAt"`
-	Cluster     Cluster       `json:"cluster"`
-	Collectors  []Collector   `json:"collectors"`
-	Summary     []DomainCount `json:"summary"`
-	Findings    []Finding     `json:"findings"`
+	GeneratedAt     time.Time       `json:"generatedAt"`
+	Cluster         Cluster         `json:"cluster"`
+	Collectors      []Collector     `json:"collectors"`
+	Summary         []DomainCount   `json:"summary"`
+	Vulnerabilities []Vulnerability `json:"vulnerabilities,omitempty"`
+	Findings        []Finding       `json:"findings"`
 }
 
 // SeverityRank orders severities so --fail-on can compare them.

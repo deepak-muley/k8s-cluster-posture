@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/deepak-muley/k8s-cluster-posture/internal/catalog"
 	"github.com/deepak-muley/k8s-cluster-posture/internal/collect"
@@ -20,22 +21,68 @@ import (
 type Options struct {
 	Kubeconfig string
 	Namespace  string
+	Scanners   string
+	Timeout    time.Duration
+	SkipImages bool
+	Parallel   int
 	Runner     runexec.Runner
+}
+
+// Invocation is one `trivy k8s` command.
+// Config checks do not download images. The image command does, and that is the slow scan.
+type Invocation struct {
+	Name       string
+	Scanners   string
+	Timeout    time.Duration
+	SkipImages bool
+	Parallel   int
+}
+
+// Invocations is the order the CLI runs trivy.
+// Config runs first so its findings survive when image scanning is killed.
+// configTimeout and imageTimeout are the trivy --timeout values.
+func Invocations(configTimeout, imageTimeout time.Duration) []Invocation {
+	return []Invocation{
+		{Name: "config", Scanners: "misconfig,secret,rbac", Timeout: configTimeout, SkipImages: true},
+		// --parallel 1 keeps image scans off Trivy's default of 5. Those
+		// workers lock the same filesystem cache. On macOS the lock is not
+		// reentrant, and each extra worker fails with "cache may be in use
+		// by another process".
+		{Name: "images", Scanners: "vuln,secret", Timeout: imageTimeout, Parallel: 1},
+	}
+}
+
+// Options copies base and applies this invocation's scanners and timeout.
+func (inv Invocation) Options(base Options) Options {
+	base.Scanners = inv.Scanners
+	base.Timeout = inv.Timeout
+	base.SkipImages = inv.SkipImages
+	base.Parallel = inv.Parallel
+	return base
+}
+
+// Part is one invocation's findings and collector status.
+type Part struct {
+	Name     string
+	Findings []model.Finding
+	Vulns    []model.Vulnerability
+	Status   model.Collector
 }
 
 // Collect runs `trivy k8s` and converts failures into findings.
 // A missing binary is a skipped collector, not a scan failure.
-func Collect(ctx context.Context, opt Options) ([]model.Finding, model.Collector) {
+// Vulnerabilities are the image CVEs, one row per CVE, package version, and workload.
+func Collect(ctx context.Context, opt Options) ([]model.Finding, []model.Vulnerability, model.Collector) {
 	runner := opt.Runner
 	if runner == nil {
 		runner = runexec.Local{}
 	}
 	path, err := runner.LookPath("trivy")
 	if err != nil {
-		return nil, model.Collector{Name: "trivy", Status: "skipped", Detail: "trivy not found on PATH"}
+		return nil, nil, model.Collector{Name: "trivy", Status: "skipped", Detail: "trivy not found on PATH"}
 	}
 	stdout, stderr, runErr := runner.Run(ctx, path, args(opt), nil)
-	findings, parseErr := Parse(extractJSON(stdout))
+	findings, vulns, parseErr := Parse(extractJSON(stdout))
 	if parseErr != nil {
 		detail := parseErr.Error()
 		if runErr != nil {
@@ -44,34 +91,111 @@ func Collect(ctx context.Context, opt Options) ([]model.Finding, model.Collector
 		if tail := tailText(stderr, 400); tail != "" {
 			detail += ": " + tail
 		}
-		return nil, model.Collector{Name: "trivy", Status: "error", Detail: detail}
+		return nil, nil, model.Collector{Name: "trivy", Status: "error", Detail: detail}
 	}
 	status := model.Collector{Name: "trivy", Status: "ran"}
 	if runErr != nil {
 		status.Detail = "trivy exited non-zero; JSON findings were parsed"
 	}
-	return findings, status
+	return findings, vulns, status
+}
+
+// Combine merges invocation results.
+// A config success is kept when the image command fails. The same control on
+// the same resource is kept once, preferring the longer evidence string.
+func Combine(parts []Part) ([]model.Finding, []model.Vulnerability, model.Collector) {
+	status := model.Collector{Name: "trivy", Status: "ran"}
+	if len(parts) == 0 {
+		return nil, nil, model.Collector{Name: "trivy", Status: "error", Detail: "no trivy scans ran"}
+	}
+	seen := map[string]int{}
+	var findings []model.Finding
+	var vulns []model.Vulnerability
+	var details []string
+	ran := false
+	allSkipped := true
+	for _, part := range parts {
+		if part.Status.Status != "skipped" {
+			allSkipped = false
+		}
+		if part.Status.Status == "ran" {
+			ran = true
+		}
+		if detail := partDetail(part); detail != "" {
+			details = append(details, detail)
+		}
+		for _, finding := range part.Findings {
+			key := finding.ControlID + "\x00" + finding.Resource
+			if i, ok := seen[key]; ok {
+				if len(finding.Evidence) > len(findings[i].Evidence) {
+					findings[i] = finding
+				}
+				continue
+			}
+			seen[key] = len(findings)
+			findings = append(findings, finding)
+		}
+		vulns = append(vulns, part.Vulns...)
+	}
+	if allSkipped {
+		status.Status = "skipped"
+		status.Detail = parts[0].Status.Detail
+		return nil, nil, status
+	}
+	if !ran {
+		status.Status = "error"
+	}
+	status.Detail = strings.Join(details, "; ")
+	return findings, dedupeVulns(vulns), status
+}
+
+func partDetail(part Part) string {
+	if part.Status.Status == "skipped" || part.Status.Detail == "" {
+		return ""
+	}
+	if part.Name == "" {
+		return part.Status.Detail
+	}
+	return part.Name + ": " + part.Status.Detail
 }
 
 func args(opt Options) []string {
-	// These are every scanner trivy k8s accepts. Image CVEs land in the
-	// posture report as TRIVY-VULN. RBAC checks are misconfigurations on
-	// Role, RoleBinding, ClusterRole, and ClusterRoleBinding. The node OS
-	// image is not part of this scan.
+	// Config uses misconfig, secret, and rbac with --skip-images, so it does
+	// not download container images. The image command scans vulnerabilities
+	// and secrets inside images. Image CVEs land in the report as TRIVY-VULN.
+	// RBAC checks are misconfigurations on Role, RoleBinding, ClusterRole,
+	// and ClusterRoleBinding. The node OS image is not part of this scan.
 	// --disable-node-collector skips the privileged node-collector Job.
 	// That Job's active deadline is about five minutes and is not the
 	// client --timeout. On kind it usually dies with DeadlineExceeded
 	// while pulling ghcr.io/aquasecurity/node-collector, and Trivy then
 	// exits with no JSON, dropping the other results. Node filesystem
 	// checks are host facts this scanner leaves not_assessable.
+	// --list-all-pkgs=false keeps package inventories out of the JSON.
+	// The report only records vulnerabilities.
+	timeout := opt.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	scanners := opt.Scanners
+	if scanners == "" {
+		scanners = "misconfig,secret,rbac"
+	}
 	out := []string{
 		"k8s",
-		"--quiet",
-		"--timeout", "12m",
+		"--timeout", formatTimeout(timeout),
 		"--disable-node-collector",
+		"--no-progress",
+		"--list-all-pkgs=false",
 		"--format", "json",
 		"--report", "all",
-		"--scanners", "vuln,misconfig,secret,rbac",
+		"--scanners", scanners,
+	}
+	if opt.SkipImages {
+		out = append(out, "--skip-images")
+	}
+	if opt.Parallel > 0 {
+		out = append(out, "--parallel", fmt.Sprintf("%d", opt.Parallel))
 	}
 	if opt.Kubeconfig != "" {
 		out = append(out, "--kubeconfig", opt.Kubeconfig)
@@ -80,6 +204,13 @@ func args(opt Options) []string {
 		out = append(out, "--include-namespaces", opt.Namespace)
 	}
 	return out
+}
+
+func formatTimeout(d time.Duration) string {
+	if d > 0 && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	return d.String()
 }
 
 // Command is the trivy invocation Collect will run.
@@ -118,12 +249,20 @@ type misconfiguration struct {
 	Resolution string `json:"Resolution"`
 }
 
+type cvssScoreSet struct {
+	V2Score float64 `json:"V2Score"`
+	V3Score float64 `json:"V3Score"`
+}
+
 type vulnerability struct {
-	VulnerabilityID  string `json:"VulnerabilityID"`
-	PkgName          string `json:"PkgName"`
-	InstalledVersion string `json:"InstalledVersion"`
-	Severity         string `json:"Severity"`
-	Title            string `json:"Title"`
+	VulnerabilityID  string                  `json:"VulnerabilityID"`
+	PkgName          string                  `json:"PkgName"`
+	InstalledVersion string                  `json:"InstalledVersion"`
+	FixedVersion     string                  `json:"FixedVersion"`
+	Severity         string                  `json:"Severity"`
+	Title            string                  `json:"Title"`
+	PrimaryURL       string                  `json:"PrimaryURL"`
+	CVSS             map[string]cvssScoreSet `json:"CVSS"`
 }
 
 type secretFinding struct {
@@ -133,30 +272,35 @@ type secretFinding struct {
 	Category string `json:"Category"`
 }
 
-// Parse converts a Trivy cluster JSON report into findings.
-func Parse(data []byte) ([]model.Finding, error) {
+// Parse converts a Trivy cluster JSON report into findings and image CVEs.
+func Parse(data []byte) ([]model.Finding, []model.Vulnerability, error) {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
-		return nil, errors.New("trivy returned empty output")
+		return nil, nil, errors.New("trivy returned empty output")
 	}
 	var rep report
 	if err := json.Unmarshal(data, &rep); err != nil {
-		return nil, fmt.Errorf("trivy JSON: %w", err)
+		return nil, nil, fmt.Errorf("trivy JSON: %w", err)
 	}
 	if rep.Resources == nil && rep.Results == nil && rep.SchemaVersion == 0 && rep.ClusterName == "" {
-		return nil, errors.New("trivy JSON did not match the cluster report schema")
+		return nil, nil, errors.New("trivy JSON did not match the cluster report schema")
 	}
 	var findings []model.Finding
+	var vulns []model.Vulnerability
 	if len(rep.Resources) == 0 && len(rep.Results) > 0 {
-		findings = append(findings, findingsFromResult("", "", "", rep.Results)...)
+		f, v := findingsFromResult("", "", "", rep.Results)
+		findings = append(findings, f...)
+		vulns = append(vulns, v...)
 	}
 	for _, res := range rep.Resources {
-		findings = append(findings, findingsFromResult(res.Namespace, res.Kind, res.Name, res.Results)...)
+		f, v := findingsFromResult(res.Namespace, res.Kind, res.Name, res.Results)
+		findings = append(findings, f...)
+		vulns = append(vulns, v...)
 	}
-	return findings, nil
+	return findings, dedupeVulns(vulns), nil
 }
 
-func findingsFromResult(namespace, kind, name string, results []result) []model.Finding {
+func findingsFromResult(namespace, kind, name string, results []result) ([]model.Finding, []model.Vulnerability) {
 	ref := resourceRef(namespace, kind, name)
 	var out []model.Finding
 	var vulns []vulnerability
@@ -201,7 +345,7 @@ func findingsFromResult(namespace, kind, name string, results []result) []model.
 	if len(secrets) > 0 {
 		out = append(out, secretSummary(ref, namespace, secrets))
 	}
-	return out
+	return out, imageVulnerabilities(ref, vulns)
 }
 
 func trivyControlID(mis misconfiguration) string {
@@ -229,6 +373,83 @@ func trivyControlID(mis misconfiguration) string {
 	default:
 		return ""
 	}
+}
+
+func imageVulnerabilities(ref string, vulns []vulnerability) []model.Vulnerability {
+	var out []model.Vulnerability
+	for _, vuln := range vulns {
+		if vuln.VulnerabilityID == "" {
+			continue
+		}
+		out = append(out, model.Vulnerability{
+			ID:               vuln.VulnerabilityID,
+			Title:            vuln.Title,
+			Severity:         knownSeverity(vuln.Severity),
+			Score:            cvssScore(vuln),
+			Package:          vuln.PkgName,
+			InstalledVersion: vuln.InstalledVersion,
+			FixedVersion:     vuln.FixedVersion,
+			Resource:         ref,
+			URL:              vuln.PrimaryURL,
+		})
+	}
+	return out
+}
+
+// cvssScore prefers the NVD v3 score, then any vendor v3 score, then v2.
+func cvssScore(vuln vulnerability) float64 {
+	if nvd, ok := vuln.CVSS["nvd"]; ok && nvd.V3Score > 0 {
+		return nvd.V3Score
+	}
+	var best float64
+	for _, info := range vuln.CVSS {
+		if info.V3Score > best {
+			best = info.V3Score
+		}
+	}
+	if best > 0 {
+		return best
+	}
+	for _, info := range vuln.CVSS {
+		if info.V2Score > best {
+			best = info.V2Score
+		}
+	}
+	return best
+}
+
+func knownSeverity(raw string) model.Severity {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "critical", "high", "medium", "low":
+		return collect.ParseSeverity(raw)
+	default:
+		return ""
+	}
+}
+
+func dedupeVulns(in []model.Vulnerability) []model.Vulnerability {
+	type key struct {
+		id, pkg, ver, res string
+	}
+	best := map[key]model.Vulnerability{}
+	var order []key
+	for _, vuln := range in {
+		k := key{vuln.ID, vuln.Package, vuln.InstalledVersion, vuln.Resource}
+		prev, ok := best[k]
+		if !ok {
+			order = append(order, k)
+			best[k] = vuln
+			continue
+		}
+		if vuln.Score > prev.Score {
+			best[k] = vuln
+		}
+	}
+	out := make([]model.Vulnerability, 0, len(order))
+	for _, k := range order {
+		out = append(out, best[k])
+	}
+	return out
 }
 
 func vulnFinding(ref, namespace string, vulns []vulnerability) model.Finding {
