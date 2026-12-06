@@ -25,6 +25,7 @@ type Options struct {
 	Timeout    time.Duration
 	SkipImages bool
 	Parallel   int
+	Severity   string
 	Runner     runexec.Runner
 }
 
@@ -36,6 +37,7 @@ type Invocation struct {
 	Timeout    time.Duration
 	SkipImages bool
 	Parallel   int
+	Severity   string
 }
 
 // Invocations is the order the CLI runs trivy.
@@ -58,6 +60,7 @@ func (inv Invocation) Options(base Options) Options {
 	base.Timeout = inv.Timeout
 	base.SkipImages = inv.SkipImages
 	base.Parallel = inv.Parallel
+	base.Severity = inv.Severity
 	return base
 }
 
@@ -216,6 +219,72 @@ func formatTimeout(d time.Duration) string {
 // Command is the trivy invocation Collect will run.
 func Command(opt Options) string {
 	return runexec.Format("trivy", args(opt))
+}
+
+// SummaryInvocations are terminal commands for the Trivy scans and each scanner.
+// The scan entries match what posture scan runs. The scanner entries run one
+// scanner at a time. None of them pass --format json.
+func SummaryInvocations(configTimeout, imageTimeout time.Duration) []Invocation {
+	return []Invocation{
+		{Name: "scan config", Scanners: "misconfig,secret,rbac", Timeout: configTimeout, SkipImages: true},
+		{Name: "scan images", Scanners: "vuln,secret", Timeout: imageTimeout, Parallel: 1},
+		{Name: "scanner misconfig", Scanners: "misconfig", Timeout: configTimeout, SkipImages: true},
+		{Name: "scanner secret", Scanners: "secret", Timeout: configTimeout, SkipImages: true},
+		{Name: "scanner rbac", Scanners: "rbac", Timeout: configTimeout, SkipImages: true},
+		{Name: "scanner vuln", Scanners: "vuln", Timeout: imageTimeout, Parallel: 1},
+		{Name: "scanner image-secret", Scanners: "secret", Timeout: imageTimeout, Parallel: 1},
+	}
+}
+
+// CVESummaryInvocations lists image CVEs one CVSS band at a time.
+// Trivy severity labels use the CVSS v3 ranges the report uses: critical is
+// 9.0-10.0, high is 7.0-8.9, medium is 4.0-6.9, and low is 0.1-3.9.
+func CVESummaryInvocations(imageTimeout time.Duration) []Invocation {
+	return []Invocation{
+		{Name: "cve critical (CVSS 9.0-10.0)", Scanners: "vuln", Timeout: imageTimeout, Parallel: 1, Severity: "CRITICAL"},
+		{Name: "cve high (CVSS 7.0-8.9)", Scanners: "vuln", Timeout: imageTimeout, Parallel: 1, Severity: "HIGH"},
+		{Name: "cve medium (CVSS 4.0-6.9)", Scanners: "vuln", Timeout: imageTimeout, Parallel: 1, Severity: "MEDIUM"},
+		{Name: "cve low (CVSS 0.1-3.9)", Scanners: "vuln", Timeout: imageTimeout, Parallel: 1, Severity: "LOW"},
+	}
+}
+
+// SummaryCommand is the terminal form of one Trivy invocation.
+// It uses --report summary and does not pass --format json.
+func SummaryCommand(opt Options) string {
+	return runexec.Format("trivy", summaryArgs(opt))
+}
+
+func summaryArgs(opt Options) []string {
+	timeout := opt.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	scanners := opt.Scanners
+	if scanners == "" {
+		scanners = "misconfig,secret,rbac"
+	}
+	out := []string{
+		"k8s",
+		"--timeout", formatTimeout(timeout),
+		"--disable-node-collector",
+	}
+	if opt.SkipImages {
+		out = append(out, "--skip-images")
+	}
+	if opt.Parallel > 0 {
+		out = append(out, "--parallel", fmt.Sprintf("%d", opt.Parallel))
+	}
+	if opt.Severity != "" {
+		out = append(out, "--severity", opt.Severity)
+	}
+	out = append(out, "--report", "summary", "--scanners", scanners)
+	if opt.Kubeconfig != "" {
+		out = append(out, "--kubeconfig", opt.Kubeconfig)
+	}
+	if opt.Namespace != "" {
+		out = append(out, "--include-namespaces", opt.Namespace)
+	}
+	return out
 }
 
 type report struct {

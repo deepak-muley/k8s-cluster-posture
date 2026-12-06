@@ -8,8 +8,11 @@ Host-only facts, such as kubelet ports, etcd exposure, and control-plane flags o
 
 ```bash
 go run ./cmd/posture scan
+go run ./cmd/posture commands
 go run ./cmd/posture controls
 ```
+
+`posture commands` prints every kubectl list, every Trivy scanner, every CVSS band of image CVEs, and every Kubescape framework as a terminal summary. `posture command-list` is the same command. Those commands do not pass `--format json`. Trivy uses `--report summary`. Critical CVEs are CVSS 9.0-10.0, high is 7.0-8.9, medium is 4.0-6.9, and low is 0.1-3.9. `--namespace`, `--kubeconfig`, `--trivy-config-timeout`, and `--trivy-image-timeout` are copied into the printed commands when you set them.
 
 `scan` uses the current kubeconfig. Useful flags:
 

@@ -19,4 +19,8 @@ func TestReadCommand(t *testing.T) {
 	if version != "kubectl version" {
 		t.Fatalf("version = %s", version)
 	}
+	lines := ReadCommands(Options{})
+	if len(lines) != 1+len(ReadKeys()) || lines[0] != "kubectl version" || lines[3] != "kubectl get pods -A" {
+		t.Fatalf("commands = %v", lines)
+	}
 }

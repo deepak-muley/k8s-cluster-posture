@@ -76,6 +76,28 @@ func Command(opt Options) string {
 	return runexec.Format("kubescape", args(opt))
 }
 
+// FrameworkList is each framework Collect scans, in order.
+func FrameworkList() []string {
+	return strings.Split(frameworks, ",")
+}
+
+// SummaryCommand is the terminal form of one Kubescape framework scan.
+// An empty framework prints the full set Collect runs. The command does not
+// pass --format json, so Kubescape prints the compliance score and control table.
+func SummaryCommand(opt Options, framework string) string {
+	if framework == "" {
+		framework = frameworks
+	}
+	out := []string{"scan", "framework", framework}
+	if opt.Kubeconfig != "" {
+		out = append(out, "--kubeconfig", opt.Kubeconfig)
+	}
+	if opt.Namespace != "" {
+		out = append(out, "--include-namespaces", opt.Namespace)
+	}
+	return runexec.Format("kubescape", out)
+}
+
 // Parse converts Kubescape JSON into findings. Several output shapes are accepted.
 func Parse(data []byte) ([]model.Finding, error) {
 	data = bytes.TrimSpace(data)

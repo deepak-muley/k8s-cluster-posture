@@ -61,6 +61,11 @@ means the API cannot show the fact, which is common on managed control planes.
 error means a list was forbidden or failed. not_assessable is neither a pass
 nor a failure.
 
+posture commands prints every kubectl list, every Trivy scanner, every CVSS
+band of image CVEs, and every Kubescape framework as a terminal summary.
+posture command-list is the same command. Those commands do not pass
+--format json. Trivy uses --report summary. Critical CVEs are CVSS 9.0-10.0.
+
 Exit status:
   0  the scan finished
   1  --fail-on matched a failing finding
@@ -68,6 +73,8 @@ Exit status:
 		Example: `  posture scan
   posture scan --context dev --namespace shop --fail-on high
   posture scan --skip-tools --output ./out
+  posture commands
+  posture command-list
   posture controls
   posture help scan`,
 		SilenceUsage:  true,
@@ -166,8 +173,82 @@ Trivy and Kubescape add extra findings at scan time. Those ids are not part of t
 			return err
 		},
 	}
-	root.AddCommand(scan, controls)
+	commandsCmd := &cobra.Command{
+		Use:     "commands",
+		Aliases: []string{"command-list"},
+		Short:   "Print the terminal commands for every collector and scanner",
+		Long: `Print the commands a scan runs, in a form you can read in a terminal.
+
+Native checks are kubectl lists. Trivy uses --report summary. Kubescape prints
+its compliance score and control table. None of these commands pass --format json.
+
+The trivy "scan" lines are the two commands posture scan runs. The trivy
+"scanner" lines run one scanner at a time: misconfig, secret, rbac, vuln, and
+image secrets. The trivy "cve" lines list image CVEs for one CVSS band:
+critical is 9.0-10.0, high is 7.0-8.9, medium is 4.0-6.9, and low is 0.1-3.9.
+Kubescape is printed once for the full framework set and once for each framework.
+
+--trivy-config-timeout and --trivy-image-timeout change the trivy --timeout
+values. --kubeconfig and --namespace are added when those flags are set.`,
+		Example: `  posture commands
+  posture command-list
+  posture commands --namespace shop --trivy-image-timeout 90m`,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			configTimeout, err := parsePositiveDuration("--trivy-config-timeout", trivyConfigTimeout)
+			if err != nil {
+				return &ExitError{Code: 2, Err: err}
+			}
+			imageTimeout, err := parsePositiveDuration("--trivy-image-timeout", trivyImageTimeout)
+			if err != nil {
+				return &ExitError{Code: 2, Err: err}
+			}
+			_, err = io.WriteString(cmd.OutOrStdout(), formatCommandList(commandListConfig{
+				Kubeconfig:         kubeconfig,
+				Namespace:          namespace,
+				TrivyConfigTimeout: configTimeout,
+				TrivyImageTimeout:  imageTimeout,
+			}))
+			return err
+		},
+	}
+	commandsCmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "kubeconfig file (default: KUBECONFIG, then ~/.kube/config)")
+	commandsCmd.Flags().StringVar(&namespace, "namespace", "", "limit namespaced objects to this namespace; cluster-scoped checks still run")
+	commandsCmd.Flags().DurationVar(&trivyConfigTimeout, "trivy-config-timeout", 15*time.Minute, "limit for the trivy misconfig, secret, and RBAC command (30m, 90m, 2h)")
+	commandsCmd.Flags().DurationVar(&trivyImageTimeout, "trivy-image-timeout", 35*time.Minute, "limit for the trivy image vulnerability and secret command (30m, 90m, 2h)")
+
+	root.AddCommand(scan, commandsCmd, controls)
 	return root
+}
+
+type commandListConfig struct {
+	Kubeconfig         string
+	Namespace          string
+	TrivyConfigTimeout time.Duration
+	TrivyImageTimeout  time.Duration
+}
+
+func formatCommandList(cfg commandListConfig) string {
+	var b strings.Builder
+	readOpt := cluster.Options{Kubeconfig: cfg.Kubeconfig, Namespace: cfg.Namespace}
+	b.WriteString("# native\n")
+	for _, line := range cluster.ReadCommands(readOpt) {
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("\n")
+	base := trivy.Options{Kubeconfig: cfg.Kubeconfig, Namespace: cfg.Namespace}
+	for _, inv := range trivy.SummaryInvocations(cfg.TrivyConfigTimeout, cfg.TrivyImageTimeout) {
+		fmt.Fprintf(&b, "# trivy %s\n%s\n\n", inv.Name, trivy.SummaryCommand(inv.Options(base)))
+	}
+	for _, inv := range trivy.CVESummaryInvocations(cfg.TrivyImageTimeout) {
+		fmt.Fprintf(&b, "# trivy %s\n%s\n\n", inv.Name, trivy.SummaryCommand(inv.Options(base)))
+	}
+	ks := kubescape.Options{Kubeconfig: cfg.Kubeconfig, Namespace: cfg.Namespace}
+	fmt.Fprintf(&b, "# kubescape scan\n%s\n\n", kubescape.SummaryCommand(ks, ""))
+	for _, framework := range kubescape.FrameworkList() {
+		fmt.Fprintf(&b, "# kubescape %s\n%s\n\n", framework, kubescape.SummaryCommand(ks, framework))
+	}
+	return b.String()
 }
 
 type scanConfig struct {
